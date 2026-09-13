@@ -2,25 +2,30 @@ import { useEffect, useRef, useState } from "react";
 import {
   apiCreateSession,
   apiDeleteFile,
+  apiDeleteImage,
   apiHistory,
   apiListFiles,
+  apiListImages,
   apiListSessions,
   apiSuggestions,
   chatStream,
   HistoryRecord,
+  liveStream,
   ResultEvent,
   SessionInfo,
   toCsv,
   TraceDetail,
   UploadedFile,
   uploadFile,
+  uploadImage,
 } from "./api";
 import ChartBox from "./ChartBox";
 import Landing, { SUGGESTIONS as STATIC_SUGGESTIONS } from "./Landing";
 import Settings from "./Settings";
+import { invoke, isTauri, listenTauri } from "./tauri";
 
 type Message =
-  | { kind: "user"; text: string }
+  | { kind: "user"; text: string; images?: string[] }
   | { kind: "agent"; text: string } // clarify 提问
   | { kind: "result"; data: ResultEvent; trace?: TraceEntry[] };
 
@@ -34,6 +39,8 @@ export default function Chat() {
   const [current, setCurrent] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [files, setFiles] = useState<UploadedFile[]>([]);
+  // 截图（M2）：随本轮问题发送,发送后清空
+  const [images, setImages] = useState<UploadedFile[]>([]);
   const [input, setInput] = useState("");
   const [pendingClarify, setPendingClarify] = useState<string | null>(null);
   const [thinking, setThinking] = useState(false);
@@ -127,12 +134,53 @@ export default function Chat() {
     }
   };
 
+  // 截取屏幕区域：壳侧 screencapture -i → PNG bytes → 上传 sidecar images/
+  const [capturing, setCapturing] = useState(false);
+  const captureScreenshot = async () => {
+    if (!current || !isTauri()) {
+      setError("截图需在 DataPivot.app 中使用");
+      return;
+    }
+    setCapturing(true);
+    setError("");
+    try {
+      // invoke 返回 JSON number[]（Tauri IPC 默认序列化）；转 Uint8Array 重组 PNG。
+      // null = 用户取消了选区（ESC）
+      const bytes = await invoke<number[] | null>("capture_screenshot");
+      if (!bytes) return;
+      const png = new File([new Uint8Array(bytes)], "screenshot.png", { type: "image/png" });
+      const path = await uploadImage(current, png);
+      setImages((imgs) => [...imgs, { filename: "截图", path }]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  // PTT 语音转写：壳侧录音 → sidecar whisper → transcript 事件填入输入框
+  const [pttActive, setPttActive] = useState(false);
+  useEffect(() => {
+    const off1 = listenTauri<{ text: string }>("transcript", ({ text }) => {
+      setInput((prev) => (prev ? `${prev}${text}` : text));
+      taRef.current?.focus();
+    });
+    const off2 = listenTauri<{ active: boolean }>("ptt", ({ active }) => setPttActive(active));
+    const off3 = listenTauri<{ message: string }>("ptt_error", ({ message }) => setError(message));
+    return () => {
+      off1();
+      off2();
+      off3();
+    };
+  }, []);
+
   const openSession = async (sid: string) => {
     invalidateStream();
     setCurrent(sid);
     setPendingClarify(null);
     setError("");
     setFiles([]);
+    setImages([]);
     setMessages([]);
     try {
       const { history } = await apiHistory(sid);
@@ -160,6 +208,9 @@ export default function Chat() {
     apiListFiles(sid)
       .then((r) => setFiles(r.files))
       .catch(() => {});
+    apiListImages(sid)
+      .then((r) => setImages(r.images))
+      .catch(() => {});
   };
 
   // 显式新建:回到首页,首条分析目标发送时才隐式创建会话
@@ -168,6 +219,7 @@ export default function Chat() {
     setCurrent(null);
     setMessages([]);
     setFiles([]);
+    setImages([]);
     setPendingClarify(null);
     setError("");
     setInput("");
@@ -242,6 +294,17 @@ export default function Chat() {
     }
   };
 
+  // 移除截图:乐观移除 UI,后端按路径删除
+  const removeImage = async (path: string) => {
+    if (!current) return;
+    setImages((imgs) => imgs.filter((x) => x.path !== path));
+    try {
+      await apiDeleteImage(current, path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const send = (text?: string, resume?: string) => {
     if (!current) return;
     void doSend(current, text ?? input, [], resume);
@@ -259,8 +322,11 @@ export default function Chat() {
     setError("");
     setStage(null);
     setThinking(true);
-    // resume 分支:question 即用户对澄清的回答,同样入消息流
-    setMessages((m) => [...m, { kind: "user", text: question }]);
+    // resume 分支:question 即用户对澄清的回答,同样入消息流;
+    // 截图只随新问题发送(resume 续答时保留在输入卡,不静默丢弃)
+    const imgPaths = resume ? [] : images.map((x) => x.path);
+    setMessages((m) => [...m, { kind: "user", text: question, images: imgPaths }]);
+    if (!resume) setImages([]);
     if (resume) setPendingClarify(null);
     for (const f of uploads) {
       if (!alive()) return;
@@ -278,7 +344,11 @@ export default function Chat() {
     liveTraceRef.current = [];
     pendingToolsRef.current = [];
     try {
-      for await (const ev of chatStream(sid, { question, resume }, controller.signal)) {
+      // 有截图 → 走 live 端点（视觉模型解读注入）；否则与 Web 版同走 /chat
+      const stream = imgPaths.length > 0
+        ? liveStream(sid, { question, resume, images: imgPaths }, controller.signal)
+        : chatStream(sid, { question, resume }, controller.signal);
+      for await (const ev of stream) {
         if (!alive()) return;
         if (ev.type === "clarification") {
           setPendingClarify(ev.question);
@@ -292,6 +362,16 @@ export default function Chat() {
               trace: liveTraceRef.current.length ? [...liveTraceRef.current] : undefined,
             },
           ]);
+          // 悬浮卡（M2）：桌面模式下推送结果摘要到 overlay 窗口
+          if (isTauri()) {
+            void invoke("show_card", {
+              narration: ev.narration,
+              columns: ev.columns,
+              rows: ev.rows.slice(0, 20),
+              total_rows: ev.total_rows ?? ev.rows.length,
+              chart: ev.chart ?? null,
+            }).catch(() => {});
+          }
         } else if (ev.type === "progress") {
           setStage(ev.stage);
           if (ev.detail) {
@@ -420,7 +500,12 @@ export default function Chat() {
                 <div className="mx-auto flex max-w-3xl flex-col gap-4">
                   {messages.map((m, i) =>
                     m.kind === "user" ? (
-                      <div key={i} className="flex animate-fade-up justify-end">
+                      <div key={i} className="flex animate-fade-up flex-col items-end gap-1">
+                        {m.images && m.images.length > 0 && (
+                          <span className="rounded-full border border-accent/40 bg-accent-soft px-2 py-0.5 font-mono text-[10px] text-accent-fg">
+                            📷 附带 {m.images.length} 张截图
+                          </span>
+                        )}
                         <div className="max-w-[75%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-accent px-4 py-2.5 text-[14px] text-white">
                           {m.text}
                         </div>
@@ -472,6 +557,12 @@ export default function Chat() {
                   ▸ 请回答 Agent 的问题后发送(将作为澄清继续分析)
                 </div>
               )}
+              {pttActive && (
+                <div className="flex w-full max-w-3xl items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft px-4 py-2 font-mono text-xs text-accent-fg">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                  🎤 正在聆听（⌥+空格），说完自动转写…
+                </div>
+              )}
               <div className="w-full max-w-3xl rounded-2xl border border-edge bg-panel/90 p-3 shadow-sm backdrop-blur-xl transition focus-within:border-accent/50">
                 {files.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-1.5">
@@ -486,6 +577,38 @@ export default function Chat() {
                           onClick={() => removeFile(f.path)}
                           title="移除文件"
                           aria-label={`移除文件 ${f.filename}`}
+                          className="flex h-4 w-4 items-center justify-center rounded-full transition hover:bg-danger-fg/25 hover:text-danger-fg"
+                        >
+                          <svg
+                            width="8"
+                            height="8"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="3.5"
+                            strokeLinecap="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M18 6 6 18M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {images.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {images.map((img) => (
+                      <span
+                        key={img.path}
+                        title={img.path}
+                        className="flex items-center gap-1.5 rounded-md border border-accent/40 bg-accent-soft px-2.5 py-0.5 font-mono text-xs text-accent-fg"
+                      >
+                        📷 {img.filename}
+                        <button
+                          onClick={() => removeImage(img.path)}
+                          title="移除截图"
+                          aria-label="移除截图"
                           className="flex h-4 w-4 items-center justify-center rounded-full transition hover:bg-danger-fg/25 hover:text-danger-fg"
                         >
                           <svg
@@ -527,6 +650,22 @@ export default function Chat() {
                   }}
                 />
                 <div className="mt-1 flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                  {isTauri() && (
+                    <button
+                      onClick={captureScreenshot}
+                      disabled={!current || thinking || capturing}
+                      title="截取屏幕区域"
+                      aria-label="截取屏幕区域"
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-edge bg-ink/50 text-base transition ${
+                        current && !thinking
+                          ? "text-fg hover:border-accent/50 hover:text-accent-fg"
+                          : "cursor-not-allowed text-fg-faint"
+                      }`}
+                    >
+                      {capturing ? "…" : "📷"}
+                    </button>
+                  )}
                   <label
                     title="上传文件"
                     aria-label="上传文件"
@@ -559,6 +698,7 @@ export default function Chat() {
                       accept=".csv,.json,.db,.sqlite,.sqlite3,.md,.markdown,.txt,.pdf,.mp4"
                     />
                   </label>
+                  </div>
                   <button
                     onClick={() => send(input, pendingClarify ? input : undefined)}
                     disabled={!current || thinking || !input.trim()}

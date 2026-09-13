@@ -44,6 +44,18 @@ _Avoid_: 图、plot、figure
 对一张图表的声明式描述（图表类型、类目轴、数据系列），由 Agent 生成，须与结果表格数据对齐。
 _Avoid_: chart config、绘图代码、echarts option（实现术语）
 
+**截图**:
+桌面 App 中用系统原生选区截取的屏幕图像，附着于当前分析目标发送（视觉模型解读为 markdown 文本后注入管线）。
+_Avoid_: 屏幕捕获、screenshot 附件、图片上传
+
+**语音提问**:
+桌面 App 中按住 ⌥+空格 录音的交互方式（松开即发送），本地 whisper 离线转写后填入输入框。
+_Avoid_: 语音输入、dictation、录音转写
+
+**悬浮卡**:
+桌面 App 的 overlay 结果窗口（always-on-top、不抢焦点），分析完成后展示结果摘要；点「展开」聚焦主窗口查看完整结果。
+_Avoid_: 结果弹窗、卡片窗口、toast
+
 ### 数据
 
 **数据集**:

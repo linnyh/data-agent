@@ -72,6 +72,47 @@ class SessionStorage:
             raise ValueError("非法路径")
         dest.unlink(missing_ok=True)
 
+    # -- 截图（M2）：独立于 context/，不进数据集扫描（DuckDB 注册器只扫 context） --
+
+    def save_image(self, session_id: str, data: bytes, suffix: str = ".png") -> Path:
+        """落盘截图到 <session>/images/<ts><suffix>，返回绝对路径。"""
+        img_dir = self.session_dir(session_id) / "images"
+        img_dir.mkdir(exist_ok=True)
+        dest = img_dir / f"{int(time.time() * 1000)}{suffix}"
+        dest.write_bytes(data)
+        return dest
+
+    def list_images(self, session_id: str) -> list[dict]:
+        """列出会话截图（相对会话目录路径，按时间正序）。"""
+        img_dir = self.session_dir(session_id) / "images"
+        if not img_dir.is_dir():
+            return []
+        sdir = self.session_dir(session_id)
+        return [
+            {"filename": f.name, "path": str(f.relative_to(sdir))}
+            for f in sorted(img_dir.iterdir())
+        ]
+
+    def delete_image(self, session_id: str, path: str) -> None:
+        """按相对路径删除截图。路径解析后必须落在会话 images 内。"""
+        sdir = self.session_dir(session_id).resolve()
+        img_dir = (sdir / "images").resolve()
+        dest = (sdir / Path(path)).resolve()
+        if not dest.is_relative_to(img_dir):
+            raise ValueError("非法路径")
+        dest.unlink(missing_ok=True)
+
+    def image_abs(self, session_id: str, rel_path: str) -> Path:
+        """相对路径 → 绝对路径（live 端点视觉模型读图用），校验落在 images 内且存在。"""
+        sdir = self.session_dir(session_id).resolve()
+        img_dir = (sdir / "images").resolve()
+        dest = (sdir / Path(rel_path)).resolve()
+        if not dest.is_relative_to(img_dir):
+            raise ValueError("非法路径")
+        if not dest.is_file():
+            raise ValueError(f"截图不存在: {rel_path}")
+        return dest
+
     def ensure_task_layout(self, session_id: str) -> Path:
         """确保任务目录布局（context/ + workdir/ + task.json）。返回会话目录。"""
         sdir = self.session_dir(session_id)

@@ -23,3 +23,8 @@ libc = "0.2"
 tokio = { version = "1", features = ["time", "sync"] }
 tauri = { version = "2.11.3", features = ["macos-private-api"] }
 tauri-plugin-log = "2"
+tauri-plugin-global-shortcut = "2"
+cpal = "0.15"
+# 仅本地 http://127.0.0.1 POST(PTT 转写),无需 TLS
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }
+objc2 = "0.5"

@@ -404,3 +404,169 @@ def test_suggestions_rule_and_fallback(client: TestClient):
         "pool_size": 0,
         "has_files": False,
     }
+
+
+# -- M2:截图 + 实时会话 + 语音转写 --------------------------------------------
+
+
+class FakeVisionLLM:
+    """截图解读 fake：返回 markdown 表格文本。"""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+
+    async def complete_vision(self, *, system: str, user: str, images: list[str]):
+        self.calls.append(images)
+        for p in images:
+            assert Path(p).is_file(), "视觉模型应收到存在的图片文件路径"
+        return "| 月份 | 销量 |\n|---|---|\n| 1月 | 100 |"
+
+
+@pytest.fixture()
+def live_client(tmp_path: Path):
+    graph = PipelineGraphBuilder(
+        solver=FakeSolver(),
+        doc_extractor=FakeDocExtractor(),
+        video_preprocessor=FakeVideoPreprocessor(),
+        llm=FakeLLM(need_clarification=False),
+    ).build()
+    db = _make_db(tmp_path / "app.db")
+    storage = SessionStorage(tmp_path / "sessions")
+    vision = FakeVisionLLM()
+    app = create_app(db=db, storage=storage, graph=graph, vision_llm=vision)
+    app.state.data_dir = tmp_path
+    with TestClient(app) as c:
+        yield c, vision
+
+
+def test_image_upload_list_delete_and_path_traversal(live_client, tmp_path: Path):
+    client, _ = live_client
+    sid = client.post("/sessions").json()["session_id"]
+
+    up = client.post(
+        f"/sessions/{sid}/images",
+        files={"file": ("shot.png", b"\x89PNGfake", "image/png")},
+    )
+    assert up.status_code == 200
+    rel = up.json()["path"]
+    assert rel.startswith("images/")
+
+    # 独立于 context（不进数据集文件列表）
+    assert client.get(f"/sessions/{sid}/files").json()["files"] == []
+    lst = client.get(f"/sessions/{sid}/images").json()["images"]
+    assert [i["path"] for i in lst] == [rel]
+
+    # 非法类型拒绝
+    bad = client.post(
+        f"/sessions/{sid}/images",
+        files={"file": ("x.gif", b"gif", "image/gif")},
+    )
+    assert bad.status_code == 400
+
+    # 删除 + 路径穿越拒绝
+    assert client.delete(f"/sessions/{sid}/images", params={"path": rel}).status_code == 200
+    assert client.get(f"/sessions/{sid}/images").json()["images"] == []
+    evil = client.delete(f"/sessions/{sid}/images", params={"path": "../secret.png"})
+    assert evil.status_code == 400
+
+
+def test_live_events_with_image_injects_vision_text(live_client):
+    client, vision = live_client
+    sid = client.post("/sessions").json()["session_id"]
+    up = client.post(
+        f"/sessions/{sid}/images",
+        files={"file": ("shot.png", b"\x89PNGfake", "image/png")},
+    )
+    rel = up.json()["path"]
+
+    r = client.post(
+        f"/live/sessions/{sid}/events",
+        json={"question": "这张图里的数据什么趋势", "images": [rel]},
+    )
+    assert r.status_code == 200
+    events = _sse_events(r.text)
+    assert events[0]["type"] == "progress" and events[0]["stage"] == "解读截图"
+    assert events[-1]["type"] == "result"
+    # 视觉模型收到会话内截图路径;结果与 /chat 同构
+    assert len(vision.calls) == 1 and vision.calls[0][0].endswith(rel)
+
+    # 历史轮次的 question:用户原话在前,截图解读在后
+    hist = client.get(f"/sessions/{sid}/history").json()["history"]
+    assert hist[0]["question"].startswith("这张图里的数据什么趋势")
+    assert "| 月份 | 销量 |" in hist[0]["question"]
+
+
+def test_live_events_without_images_matches_chat(live_client):
+    client, _ = live_client
+    sid = client.post("/sessions").json()["session_id"]
+    r = client.post(
+        f"/live/sessions/{sid}/events", json={"question": "列出 value"}
+    )
+    events = _sse_events(r.text)
+    assert events[-1]["type"] == "result"
+    assert events[-1]["rows"] == [[1], [2]]
+
+
+def test_live_events_reject_unknown_image_path(live_client):
+    client, _ = live_client
+    sid = client.post("/sessions").json()["session_id"]
+    r = client.post(
+        f"/live/sessions/{sid}/events",
+        json={"question": "q", "images": ["images/nope.png"]},
+    )
+    assert r.status_code == 400
+
+
+def test_live_events_without_vision_llm_reports_400(tmp_path: Path, monkeypatch):
+    # 隔离模型环境变量:开发机 shell 常导出 MODEL_*,_get_vision_llm 会读到
+    for k in (
+        "MODEL_API_URL", "MODEL_API_KEY", "MODEL_NAME",
+        "VIDEO_MODEL_API_URL", "VIDEO_MODEL_API_KEY", "VIDEO_MODEL_NAME",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    graph = PipelineGraphBuilder(
+        solver=FakeSolver(),
+        doc_extractor=FakeDocExtractor(),
+        video_preprocessor=FakeVideoPreprocessor(),
+        llm=FakeLLM(need_clarification=False),
+    ).build()
+    db = _make_db(tmp_path / "app.db")
+    storage = SessionStorage(tmp_path / "sessions")
+    app = create_app(db=db, storage=storage, graph=graph)  # vision_llm=None
+    app.state.data_dir = tmp_path
+    with TestClient(app) as c:
+        sid = c.post("/sessions").json()["session_id"]
+        up = c.post(
+            f"/sessions/{sid}/images",
+            files={"file": ("shot.png", b"\x89PNGfake", "image/png")},
+        )
+        r = c.post(
+            f"/live/sessions/{sid}/events",
+            json={"question": "q", "images": [up.json()["path"]]},
+        )
+        assert r.status_code == 400
+
+
+def test_transcribe_endpoint(client: TestClient, monkeypatch, tmp_path: Path):
+    # /transcribe 内部做函数级 import → 打 adapter 模块属性
+    import data_agent.adapters.asr as asr_mod
+
+    captured = {}
+
+    def fake_transcribe_utterance(path, **kwargs):
+        captured["path"] = str(path)
+        assert Path(path).is_file(), "转写端点应先落盘再调用"
+        return {"text": "帮我查一下销售趋势", "language": "zh", "duration_s": 3.2}
+
+    monkeypatch.setattr(asr_mod, "transcribe_utterance", fake_transcribe_utterance)
+
+    r = client.post(
+        "/transcribe",
+        files={"file": ("utt.wav", b"RIFFfake", "audio/wav")},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["text"] == "帮我查一下销售趋势"
+    assert body["language"] == "zh"
+    # 临时文件已清理
+    assert not Path(captured["path"]).exists()

@@ -1,9 +1,12 @@
-// 数枢桌面壳(DataPivot):sidecar 生命周期管理
+// 数枢桌面壳(DataPivot):sidecar 生命周期管理 + M2 半实时能力
+// (区域截图 / PTT 语音 / 悬浮卡 overlay)。
 // 流程:探测空闲端口(8765 起 +1)→ 首启生成 AppSupport 数据目录与 .env 模板
 //   → spawn Python sidecar → 健康检查(15s)→ 窗口导航 → 退出清理/崩溃重启一次
 //
 // sidecar 为 PyInstaller onedir 目录(Tauri externalBin 机制不支持目录),
 // 故放在 bundle Resources(binaries/<name>-<triple>/),std::process 自管理。
+
+mod voice;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,8 +17,13 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager, RunEvent, Url};
+use serde_json::json;
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{
+    Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+};
 use tauri_plugin_log::{Target, TargetKind};
+use voice::Ptt;
 
 /// 当前 sidecar 进程组 id(信号处理器用:async-signal-safe 只做 killpg)
 static SIDECAR_PGID: AtomicI32 = AtomicI32::new(0);
@@ -58,6 +66,8 @@ const ENV_TEMPLATE: &str = r#"# 数枢 DataPivot 配置模板
 struct SidecarState {
     /// 当前 sidecar 主进程 pid(bootloader);退出清理按 pid 发信号
     pid: Option<u32>,
+    /// 当前 sidecar 监听端口(PTT 转写 POST 用)
+    port: Option<u16>,
     stopping: bool,
     restarts: u32,
 }
@@ -176,7 +186,11 @@ async fn supervise(app: AppHandle, state: Arc<Mutex<SidecarState>>, data_dir: Pa
                 return;
             }
         };
-        state.lock().unwrap().pid = Some(child.id());
+        {
+            let mut s = state.lock().unwrap();
+            s.pid = Some(child.id());
+            s.port = Some(port);
+        }
         SIDECAR_PGID.store(child.id() as i32, Ordering::SeqCst);
         log::info!("sidecar 已启动 pid={} port={port}", child.id());
 
@@ -251,10 +265,138 @@ fn stop_sidecar(state: &Arc<Mutex<SidecarState>>) {
     }
 }
 
+// -- M2 命令 ----------------------------------------------------------------
+
+/// 区域截图（M2 任务 2.1）：调用 macOS 原生 `screencapture -i`（交互选区，
+/// 系统自带、零依赖；首用自动触发"屏幕录制"权限弹窗）。用户取消返回 Ok(None)。
+/// ponytail: 返回 JSON number 数组（IPC 默认序列化），截图约数百 KB 可接受；
+/// 若卡顿再换 tauri::ipc::Response 二进制通道。
+#[tauri::command]
+fn capture_screenshot() -> Result<Option<Vec<u8>>, String> {
+    let tmp = std::env::temp_dir().join(format!(
+        "datapivot-shot-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    ));
+    let path = tmp
+        .to_str()
+        .ok_or_else(|| "临时路径无效".to_string())?
+        .to_string();
+    let status = Command::new("/usr/sbin/screencapture")
+        .args(["-i", "-x", &path])
+        .status()
+        .map_err(|e| format!("启动截图失败: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(None); // 用户取消（ESC）
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("读取截图失败: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(Some(bytes))
+}
+
+/// 悬浮卡（M2 任务 2.4）：webview 收到 result 事件后推送摘要 → 卡片窗口渲染。
+/// chart 只传规格（类型/标题），完整图表在展开后的主窗口查看。
+#[tauri::command]
+fn show_card(
+    app: AppHandle,
+    narration: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    total_rows: Option<u64>,
+    chart: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let card = app
+        .get_webview_window("card")
+        .ok_or("悬浮卡窗口不存在")?;
+    let payload = json!({
+        "narration": narration,
+        "columns": columns,
+        "rows": rows,
+        "total_rows": total_rows.unwrap_or(0),
+        "chart": chart,
+    });
+    card.eval(&format!("window.renderCard && window.renderCard({payload});"))
+        .map_err(|e| format!("渲染悬浮卡失败: {e}"))?;
+    card.show().map_err(|e| format!("显示悬浮卡失败: {e}"))?;
+    Ok(())
+}
+
+/// 悬浮卡"展开"按钮：聚焦主窗口（不关闭卡片）。
+#[tauri::command]
+fn focus_main(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        w.unminimize().ok();
+        w.show().map_err(|e| e.to_string())?;
+        w.set_focus().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 悬浮卡"收起"按钮：隐藏卡片窗口。
+#[tauri::command]
+fn hide_card(app: AppHandle) -> Result<(), String> {
+    if let Some(card) = app.get_webview_window("card") {
+        card.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// macOS：把窗口设为 non-activating panel（点击不抢焦点，§4.4 悬浮卡共识 #10）
+/// 并允许跨空间/全屏辅助显示。ponytail: 直接 objc msg_send 改 styleMask，
+/// 不引 app-kit 整包。
+///
+/// 注意：NSWindowStyleMaskNonactivatingPanel 语义上仅对 NSPanel 生效，Tauri
+/// 创建的是 NSWindow——mask 是否生效需在 App 实测"卡片点击后焦点不转移"；
+/// 若不生效再上 object_setClass → NSPanel 的 hack（NSPanel 无额外 ivar，
+/// 社区有先例）。此注释即校准旋钮。
+#[cfg(target_os = "macos")]
+fn make_nonactivating(window: &tauri::WebviewWindow) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    const NONACTIVATING_PANEL: usize = 1 << 7; // NSWindowStyleMaskNonactivatingPanel
+    const CAN_JOIN_ALL_SPACES: usize = 1 << 0; // NSWindowCollectionBehaviorCanJoinAllSpaces
+    const FULLSCREEN_AUXILIARY: usize = 1 << 8; // NSWindowCollectionBehaviorFullScreenAuxiliary
+
+    let Ok(ns) = window.ns_window() else { return };
+    let ns = ns as *mut AnyObject;
+    unsafe {
+        let style: usize = msg_send![ns, styleMask];
+        let _: () = msg_send![ns, setStyleMask: style | NONACTIVATING_PANEL];
+        let _: () = msg_send![ns, setCollectionBehavior: CAN_JOIN_ALL_SPACES | FULLSCREEN_AUXILIARY];
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     unsafe { libc::signal(libc::SIGTERM, handle_sigterm as *const () as usize) };
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if !shortcut.matches(Modifiers::ALT, Code::Space) {
+                        return;
+                    }
+                    let ptt = app.state::<Arc<Ptt>>().inner().clone();
+                    match event.state() {
+                        ShortcutState::Pressed => {
+                            let state = app.state::<Arc<Mutex<SidecarState>>>();
+                            let port = state.lock().unwrap().port;
+                            let Some(port) = port else {
+                                log::warn!("PTT: sidecar 未就绪,忽略");
+                                return;
+                            };
+                            ptt.start(app.clone(), port);
+                        }
+                        ShortcutState::Released => ptt.stop(),
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             // 日志落盘 ~/Library/Logs/com.datapivot.desktop/(§4.1 日志落盘),
             // dev 与 release 一致,便于用户排障
@@ -277,9 +419,38 @@ pub fn run() {
             }
             let state = Arc::new(Mutex::new(SidecarState::default()));
             app.manage(state.clone());
+            app.manage(Arc::new(Ptt::new()));
             tauri::async_runtime::spawn(supervise(app.handle().clone(), state, data_dir));
+
+            // 全局快捷键 ⌥+空格（共识 #7）；被占用时仅记日志不阻塞启动
+            match app
+                .global_shortcut()
+                .register(Shortcut::new(Some(Modifiers::ALT), Code::Space))
+            {
+                Ok(()) => log::info!("全局快捷键已注册: ⌥+空格 (PTT)"),
+                Err(e) => log::warn!("全局快捷键注册失败(可能被占用): {e}"),
+            }
+
+            // 悬浮卡 overlay 窗口（M2 任务 2.4）：初始隐藏,有结果时弹出
+            let card = WebviewWindowBuilder::new(app, "card", WebviewUrl::App("card.html".into()))
+                .title("悬浮卡")
+                .inner_size(420.0, 320.0)
+                .min_inner_size(320.0, 200.0)
+                .resizable(true)
+                .decorations(false)
+                .always_on_top(true)
+                .visible(false)
+                .build()?;
+            #[cfg(target_os = "macos")]
+            make_nonactivating(&card);
             Ok(())
         })
+        .invoke_handler(tauri::generate_handler![
+            capture_screenshot,
+            show_card,
+            focus_main,
+            hide_card,
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+from pathlib import Path
+
 from pydantic import BaseModel
 from langchain_openai import ChatOpenAI
 
@@ -47,6 +50,29 @@ class OpenAICompatibleLLM:
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
+            ]
+        )
+        return str(resp.content)
+
+    async def complete_vision(self, *, system: str, user: str, images: list[str]) -> str:
+        """多模态补全（截图理解）：images 为图片文件路径，按 OpenAI
+        content 数组协议注入 base64 data URL。模型不支持图像时由端点返回错误。"""
+        content: list[dict] = []
+        for img in images:
+            p = Path(img)
+            ext = p.suffix.lower().lstrip(".") or "png"
+            b64 = base64.b64encode(p.read_bytes()).decode()
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/{ext};base64,{b64}"},
+                }
+            )
+        content.append({"type": "text", "text": user})
+        resp = await self._chat.ainvoke(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": content},
             ]
         )
         return str(resp.content)

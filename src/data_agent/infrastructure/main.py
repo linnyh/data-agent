@@ -60,7 +60,11 @@ async def build_application():
     checkpointer = await build_checkpointer(data_dir / "checkpoints.db")
     graph = container.build_graph(checkpointer=checkpointer)
 
-    app = create_app(db=db, storage=storage, graph=graph, llm=container.llm_nothink)
+    # 截图解读视觉模型（M2 live 端点）在 create_app 内请求期按 os.environ
+    # 解析（VIDEO_MODEL_* 覆盖回退主模型），设置页保存后立即生效
+    app = create_app(
+        db=db, storage=storage, graph=graph, llm=container.llm_nothink
+    )
     app.state.db = db
     app.state.checkpointer = checkpointer
     app.state.data_dir = data_dir  # 设置端点持久化 .env 用

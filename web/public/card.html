@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>数枢卡片</title>
+  <style>
+    :root {
+      --bg: rgba(24, 26, 32, 0.92);
+      --panel: rgba(38, 41, 50, 0.9);
+      --edge: rgba(255, 255, 255, 0.08);
+      --fg: #e7e9ee;
+      --muted: #8b91a0;
+      --accent: #4f8cff;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.6 -apple-system, "PingFang SC", sans-serif;
+      overflow: hidden;
+      border-radius: var(--radius);
+      border: 1px solid var(--edge);
+      -webkit-user-select: text;
+      user-select: text;
+    }
+    .wrap { height: 100%; display: flex; flex-direction: column; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 14px 6px;
+      border-bottom: 1px solid var(--edge);
+    }
+    .title { font-size: 11px; letter-spacing: 0.2em; color: var(--muted); }
+    .actions { display: flex; gap: 6px; }
+    button {
+      border: 1px solid var(--edge);
+      background: var(--panel);
+      color: var(--fg);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    main { flex: 1; overflow: auto; padding: 10px 14px; }
+    .narration { white-space: pre-wrap; margin-bottom: 10px; max-height: 40%; }
+    table { border-collapse: collapse; width: 100%; font-size: 12px; }
+    th, td { border: 1px solid var(--edge); padding: 4px 8px; text-align: left; font-family: ui-monospace, monospace; }
+    th { background: rgba(0,0,0,0.25); color: var(--muted); font-weight: 500; }
+    .meta { margin-top: 8px; color: var(--muted); font-size: 11px; }
+    .empty { color: var(--muted); padding: 30px 0; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <span class="title">数枢 · 结果卡片</span>
+      <div class="actions">
+        <button id="expand" class="primary">展开主窗口</button>
+        <button id="dismiss">收起</button>
+      </div>
+    </header>
+    <main id="body">
+      <div class="empty">等待分析结果…</div>
+    </main>
+  </div>
+  <script src="card.js"></script>
+</body>
+</html>
