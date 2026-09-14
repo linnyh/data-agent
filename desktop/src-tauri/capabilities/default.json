@@ -6,7 +6,16 @@
     "main",
     "card"
   ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*"
+    ]
+  },
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-capture-screenshot",
+    "allow-show-card",
+    "allow-focus-main",
+    "allow-hide-card"
   ]
 }

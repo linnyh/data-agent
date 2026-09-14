@@ -300,6 +300,8 @@ fn capture_screenshot() -> Result<Option<Vec<u8>>, String> {
 
 /// 悬浮卡（M2 任务 2.4）：webview 收到 result 事件后推送摘要 → 卡片窗口渲染。
 /// chart 只传规格（类型/标题），完整图表在展开后的主窗口查看。
+/// 主窗口聚焦时不弹（用户正看着结果消息流,卡片属打扰）;仅在用户切走
+/// 时弹卡提醒——对应"混合模式"里悬浮卡承载后台/屏幕场景(共识 #11)。
 #[tauri::command]
 fn show_card(
     app: AppHandle,
@@ -309,6 +311,11 @@ fn show_card(
     total_rows: Option<u64>,
     chart: Option<serde_json::Value>,
 ) -> Result<(), String> {
+    if let Some(main) = app.get_webview_window("main") {
+        if main.is_focused().unwrap_or(false) {
+            return Ok(()); // 用户在主窗口:结果已在消息流,不弹卡
+        }
+    }
     let card = app
         .get_webview_window("card")
         .ok_or("悬浮卡窗口不存在")?;
@@ -443,6 +450,19 @@ pub fn run() {
                 .build()?;
             #[cfg(target_os = "macos")]
             make_nonactivating(&card);
+
+            // 主窗口重新聚焦 → 收起卡片(用户回来看结果,卡片使命完成)
+            if let Some(main) = app.get_webview_window("main") {
+                use tauri::WindowEvent;
+                let app_handle = app.handle().clone();
+                main.on_window_event(move |event| {
+                    if matches!(event, WindowEvent::Focused(true)) {
+                        if let Some(c) = app_handle.get_webview_window("card") {
+                            let _ = c.hide();
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

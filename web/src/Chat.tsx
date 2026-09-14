@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   apiCreateSession,
   apiDeleteFile,
@@ -47,6 +49,8 @@ export default function Chat() {
   const [stage, setStage] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [starting, setStarting] = useState(false);
+  // 打开会话时历史加载中(消息流显示加载动画)
+  const [loadingSession, setLoadingSession] = useState(false);
   // 侧边栏可见性(持久化)
   const [sidebarOpen, setSidebarOpen] = useState(
     () => localStorage.getItem("da:sidebar") !== "0",
@@ -182,6 +186,7 @@ export default function Chat() {
     setFiles([]);
     setImages([]);
     setMessages([]);
+    setLoadingSession(true);
     try {
       const { history } = await apiHistory(sid);
       setMessages(
@@ -204,6 +209,8 @@ export default function Chat() {
       );
     } catch {
       setMessages([]);
+    } finally {
+      setLoadingSession(false);
     }
     apiListFiles(sid)
       .then((r) => setFiles(r.files))
@@ -498,6 +505,12 @@ export default function Chat() {
             <div className="min-h-0 flex-1 overflow-hidden px-5 py-6">
               <div className="h-full w-[calc(100%+9px)] overflow-y-auto pr-[9px]">
                 <div className="mx-auto flex max-w-3xl flex-col gap-4">
+                  {loadingSession && (
+                    <div className="flex items-center justify-center gap-2.5 py-10 text-fg-muted" aria-live="polite">
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-edge border-t-accent" />
+                      <span className="text-[13px]">加载会话…</span>
+                    </div>
+                  )}
                   {messages.map((m, i) =>
                     m.kind === "user" ? (
                       <div key={i} className="flex animate-fade-up flex-col items-end gap-1">
@@ -792,9 +805,11 @@ function ResultBubble({
           <p className="mb-1.5 font-mono text-[10px] font-medium tracking-[0.2em] text-fg-faint">
             RESULT
           </p>
-          <p className="whitespace-pre-wrap text-[14px] text-fg-strong">
-            {data.narration || "(无叙述)"}
-          </p>
+          <div className="md-body text-[14px] text-fg-strong">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              {data.narration || "(无叙述)"}
+            </ReactMarkdown>
+          </div>
         </div>
         {data.chart && (
           <div className="border-b border-edge/60 px-4 py-3">
