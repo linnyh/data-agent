@@ -573,7 +573,7 @@ export default function Chat() {
               {pttActive && (
                 <div className="flex w-full max-w-3xl items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft px-4 py-2 font-mono text-xs text-accent-fg">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                  🎤 正在聆听（⌥+空格），说完自动转写…
+                  🎤 正在聆听，说话时实时转写（松开结束）
                 </div>
               )}
               <div className="w-full max-w-3xl rounded-2xl border border-edge bg-panel/90 p-3 shadow-sm backdrop-blur-xl transition focus-within:border-accent/50">
@@ -665,6 +665,7 @@ export default function Chat() {
                 <div className="mt-1 flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
                   {isTauri() && (
+                    <>
                     <button
                       onClick={captureScreenshot}
                       disabled={!current || thinking || capturing}
@@ -678,6 +679,26 @@ export default function Chat() {
                     >
                       {capturing ? "…" : "📷"}
                     </button>
+                    <button
+                      onPointerDown={() => void invoke("ptt_start").catch(() => {})}
+                      onPointerUp={() => void invoke("ptt_stop").catch(() => {})}
+                      onPointerLeave={() => {
+                        if (pttActive) void invoke("ptt_stop").catch(() => {});
+                      }}
+                      disabled={!current || thinking}
+                      title="按住说话，松开转写（或 ⌥+空格）"
+                      aria-label="按住说话"
+                      className={`flex h-8 w-8 shrink-0 select-none items-center justify-center rounded-md border text-base transition ${
+                        pttActive
+                          ? "border-danger-fg/60 bg-danger-fg/15"
+                          : current && !thinking
+                            ? "border-edge bg-ink/50 text-fg hover:border-accent/50 hover:text-accent-fg"
+                            : "cursor-not-allowed border-edge bg-ink/50 text-fg-faint"
+                      }`}
+                    >
+                      🎤
+                    </button>
+                    </>
                   )}
                   <label
                     title="上传文件"

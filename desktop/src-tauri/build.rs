@@ -8,6 +8,8 @@ fn main() {
         "show_card",
         "focus_main",
         "hide_card",
+        "ptt_start",
+        "ptt_stop",
       ]),
     ),
   )

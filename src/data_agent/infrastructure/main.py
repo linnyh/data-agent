@@ -65,6 +65,16 @@ async def build_application():
     app = create_app(
         db=db, storage=storage, graph=graph, llm=container.llm_nothink
     )
+
+    # ASR 预热：后台线程加载 whisper 模型（~1.4GB），首个 PTT 转写免等待
+    try:
+        import threading
+
+        from data_agent.adapters.asr import warmup_asr
+
+        threading.Thread(target=warmup_asr, daemon=True).start()
+    except Exception:
+        pass
     app.state.db = db
     app.state.checkpointer = checkpointer
     app.state.data_dir = data_dir  # 设置端点持久化 .env 用

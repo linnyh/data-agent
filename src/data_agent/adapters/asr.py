@@ -29,6 +29,15 @@ def _cached_model(model: str):
     return WhisperModel(local_dir, device="cpu", compute_type="int8")
 
 
+def warmup_asr(model: str = "medium") -> None:
+    """后台预热:sidecar 启动后即加载模型,首个 PTT 转写免去数十秒等待。
+    失败静默(目录缺失/低内存),首个转写请求再触发加载。"""
+    try:
+        _cached_model(model)
+    except Exception:
+        pass
+
+
 def transcribe_utterance(path: str | Path, *, model: str = "medium") -> dict:
     """短语音转写(PTT 用):decode + vad_filter,返回 {text, language, duration_s}。
 

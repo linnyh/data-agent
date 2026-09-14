@@ -1,13 +1,15 @@
-// PTT 语音（M2 任务 2.2）：⌥+空格 按住录音（松开即发送，共识 #7）→
-// WAV POST sidecar /transcribe → transcript 事件给 webview。
+// PTT 语音（M2 任务 2.2）：⌥+空格 按住录音（松开即发送，共识 #7）。
 //
-// 停止条件（任一满足）：快捷键松开（Released 事件）/ 能量 VAD 静音 0.8s
-// （兜底：部分 macOS 版本或系统设置下 Released 不可靠）/ 上限 30s。
+// 分段流式转写（伪实时）：能量 VAD 检测到停顿 0.6s 即把该段音频立即
+// POST /transcribe → transcript 事件推给 webview（前端自动追加到输入框），
+// 不等松开——"说完一句出一句"。松开后剩余尾段补发。
+// ponytail: 真·逐词流式需自建 whisper 解码状态机,投入产出比差;
+// 停顿分段是 whisper 流式的标准落地,体验接近且零后端改动。
 //
 // cpal::Stream 非 Send（内含裸指针与回调）：录音全生命周期放在单个工作线程内
-// （建流 → 播放 → 等停止条件 → drop 流 → 编码 → 异步 POST），Ptt 状态只保留
-// 原子标志供并发访问。
+// （建流 → 播放 → 分段处理 → 停止 → 收尾），Ptt 状态只保留原子标志供并发访问。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,9 +17,11 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tauri::{AppHandle, Emitter};
 
-/// 静音超过该时长（秒）自动停止（PTT 兜底）
-const SILENCE_STOP_S: f32 = 0.8;
-/// 录音硬上限（秒），防误触长时间占用
+/// 停顿超过该时长（秒）→ 当前段结束,立即转写
+const SEGMENT_GAP_S: f32 = 0.6;
+/// 段最短时长（秒）:更短视为噪音丢弃
+const MIN_SEGMENT_S: f32 = 0.3;
+/// 录音硬上限（秒）,防误触长时间占用
 const MAX_RECORD_S: f32 = 30.0;
 /// 能量 VAD 阈值（RMS）：低于视为静音。麦克风底噪通常在 0.003-0.01
 const SPEECH_THRESHOLD: f32 = 0.01;
@@ -81,14 +85,23 @@ fn record(app: AppHandle, port: u16, release: Arc<AtomicBool>) -> Result<(), Str
     let channels = config.channels() as usize;
 
     let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    // 段边界队列:每个元素 = 该段在 samples 中的结束索引(不含)
+    let boundaries: Arc<Mutex<VecDeque<usize>>> = Arc::new(Mutex::new(VecDeque::new()));
     let silence_stop = Arc::new(AtomicBool::new(false));
     let speech = Arc::new(AtomicBool::new(false));
     let last_speech: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
+    let segment_start: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+    // 段转写处理中标志:保证串行(whisper 单实例 CPU 密集,且防段序颠倒)
+    let transcribing: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
     let cb_samples = samples.clone();
+    let cb_boundaries = boundaries.clone();
     let cb_stop = silence_stop.clone();
     let cb_speech = speech.clone();
     let cb_last = last_speech.clone();
+    let cb_seg_start = segment_start.clone();
+    let min_seg = (MIN_SEGMENT_S * sample_rate as f32 * channels.max(1) as f32) as usize;
 
     let stream = device
         .build_input_stream(
@@ -104,9 +117,16 @@ fn record(app: AppHandle, port: u16, release: Arc<AtomicBool>) -> Result<(), Str
                     cb_speech.store(true, Ordering::SeqCst);
                     *cb_last.lock().unwrap() = Instant::now();
                 } else if cb_speech.load(Ordering::SeqCst)
-                    && cb_last.lock().unwrap().elapsed().as_secs_f32() > SILENCE_STOP_S
+                    && cb_last.lock().unwrap().elapsed().as_secs_f32() > SEGMENT_GAP_S
                 {
-                    cb_stop.store(true, Ordering::SeqCst);
+                    // 停顿 0.6s:当前段结束,立即转写(段够长才推)
+                    let total = cb_samples.lock().unwrap().len();
+                    let start = *cb_seg_start.lock().unwrap();
+                    if total.saturating_sub(start) >= min_seg {
+                        cb_boundaries.lock().unwrap().push_back(total);
+                    }
+                    *cb_seg_start.lock().unwrap() = total;
+                    *cb_last.lock().unwrap() = Instant::now(); // 防重复触发
                 }
                 let secs = cb_samples.lock().unwrap().len() as f32
                     / sample_rate as f32
@@ -124,38 +144,88 @@ fn record(app: AppHandle, port: u16, release: Arc<AtomicBool>) -> Result<(), Str
 
     // 等待停止条件：松开 / 静音兜底 / 上限
     while !release.load(Ordering::SeqCst) && !silence_stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(30));
+        drain_boundaries(
+            &app,
+            port,
+            &samples,
+            &boundaries,
+            &transcribing,
+            sample_rate,
+            channels,
+        );
     }
     drop(stream); // 停止采集
     let _ = app.emit("ptt", serde_json::json!({ "active": false }));
 
-    let buf: Vec<f32> = { samples.lock().unwrap().clone() };
-    let wav = encode_wav(&buf, sample_rate, channels as u16);
-    if wav.len() < 44 {
-        let _ = app.emit(
-            "ptt_error",
-            serde_json::json!({ "message": "录音过短,未捕捉到语音" }),
-        );
-        return Ok(());
+    // 收尾:尾段(可能短于 min_seg,仍尝试转写)
+    {
+        let total = samples.lock().unwrap().len();
+        let start = *segment_start.lock().unwrap();
+        if total > start {
+            boundaries.lock().unwrap().push_back(total);
+        }
     }
+    drain_boundaries(
+        &app,
+        port,
+        &samples,
+        &boundaries,
+        &transcribing,
+        sample_rate,
+        channels,
+    );
+
+    Ok(())
+}
+
+/// 段边界队列 → 逐段编码 → POST /transcribe → transcript 事件。
+/// 全局串行:任一时刻只有一个转写在飞(whisper 单实例 CPU 密集,并发互相拖慢;
+/// 且防段序颠倒)。上一批未处理完时本批留在队列,下一轮 drain 再取。
+fn drain_boundaries(
+    app: &AppHandle,
+    port: u16,
+    samples: &Arc<Mutex<Vec<f32>>>,
+    boundaries: &Arc<Mutex<VecDeque<usize>>>,
+    transcribing: &Arc<AtomicBool>,
+    sample_rate: u32,
+    channels: usize,
+) {
+    if transcribing.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut segs: Vec<Vec<f32>> = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let boundary = { boundaries.lock().unwrap().pop_front() };
+        let Some(end) = boundary else { break };
+        let buf: Vec<f32> = { samples.lock().unwrap()[cursor..end].to_vec() };
+        cursor = end;
+        if !buf.is_empty() {
+            segs.push(buf);
+        }
+    }
+    if segs.is_empty() {
+        return;
+    }
+    transcribing.store(true, Ordering::SeqCst);
     let app2 = app.clone();
+    let flag = transcribing.clone();
     tauri::async_runtime::spawn(async move {
-        match transcribe(port, wav).await {
-            Ok(text) if !text.is_empty() => {
-                let _ = app2.emit("transcript", serde_json::json!({ "text": text }));
-            }
-            Ok(_) => {
-                let _ = app2.emit(
-                    "ptt_error",
-                    serde_json::json!({ "message": "未识别到语音内容" }),
-                );
-            }
-            Err(e) => {
-                let _ = app2.emit("ptt_error", serde_json::json!({ "message": e }));
+        for seg in segs {
+            let wav = encode_wav(&seg, sample_rate, channels as u16);
+            match transcribe(port, wav).await {
+                Ok(text) if !text.is_empty() => {
+                    let _ = app2.emit("transcript", serde_json::json!({ "text": text }));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = app2.emit("ptt_error", serde_json::json!({ "message": e }));
+                }
             }
         }
+        flag.store(false, Ordering::SeqCst);
     });
-    Ok(())
 }
 
 /// f32 采样 → 16-bit PCM WAV（faster_whisper decode_audio 会重采样到 16k）

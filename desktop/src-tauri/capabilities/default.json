@@ -16,6 +16,8 @@
     "allow-capture-screenshot",
     "allow-show-card",
     "allow-focus-main",
-    "allow-hide-card"
+    "allow-hide-card",
+    "allow-ptt-start",
+    "allow-ptt-stop"
   ]
 }

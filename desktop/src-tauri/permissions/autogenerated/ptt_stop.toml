@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ptt-stop"
+description = "Enables the ptt_stop command without any pre-configured scope."
+commands.allow = ["ptt_stop"]
+
+[[permission]]
+identifier = "deny-ptt-stop"
+description = "Denies the ptt_stop command without any pre-configured scope."
+commands.deny = ["ptt_stop"]

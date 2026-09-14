@@ -352,6 +352,26 @@ fn hide_card(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// PTT 开始（输入卡麦克风按钮按住；快捷键 ⌥+空格 同一路径）。
+#[tauri::command]
+fn ptt_start(app: AppHandle) -> Result<(), String> {
+    let port = app
+        .state::<Arc<Mutex<SidecarState>>>()
+        .lock()
+        .unwrap()
+        .port
+        .ok_or("服务未就绪")?;
+    app.state::<Arc<Ptt>>().inner().clone().start(app, port);
+    Ok(())
+}
+
+/// PTT 停止（按钮松开；静音兜底仍有效）。
+#[tauri::command]
+fn ptt_stop(app: AppHandle) -> Result<(), String> {
+    app.state::<Arc<Ptt>>().inner().clone().stop();
+    Ok(())
+}
+
 /// macOS：把窗口设为 non-activating panel（点击不抢焦点，§4.4 悬浮卡共识 #10）
 /// 并允许跨空间/全屏辅助显示。ponytail: 直接 objc msg_send 改 styleMask，
 /// 不引 app-kit 整包。
@@ -470,6 +490,8 @@ pub fn run() {
             show_card,
             focus_main,
             hide_card,
+            ptt_start,
+            ptt_stop,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
